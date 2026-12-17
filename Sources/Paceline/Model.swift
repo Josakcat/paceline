@@ -130,6 +130,7 @@ final class AppModel {
     var accountLastActive: [String: Date] = [:]       // their newest transcript writes
     var otherUsage: [SourceUsage] = []   // Antigravity etc. (UsageSources.swift)
     var plans: [PlanUsage] = []          // subscription limits left (PlanUsage.swift)
+    var fetchAnswers: [String: FreshLimits.Answer] = [:]   // each account's last fetch answer, by id ("claude" or an extra's)
     var claudeLastActive: Date?          // newest Claude Code transcript write, for "latest used"
     var settingsTab: SettingsTab = .general
     var orderExpanded = false                     // Settings → General → Order, unfolded
@@ -318,6 +319,14 @@ final class AppModel {
             parts.append("\(PlanWindow.fableWeek) \(fable.left)%")
         }
         return parts.isEmpty ? nil : parts.joined(separator: " · ") + " left"
+    }
+
+    /// Why a Claude account's numbers aren't new, from its last fetch ("Signed out. Run …"), by agent name.
+    func fetchNote(_ agent: String) -> String? {
+        let extra = claudeAccounts.first { $0.name == agent }
+        guard extra != nil || agent == "Claude" else { return nil }
+        return FreshLimits.note(fetchAnswers[extra?.id ?? "claude"], planAt: plans.filter { $0.agent == agent }.map(\.at).max(),
+                                configDir: extra?.configDir)
     }
 
     /// "as of 7 h ago" when the newest of these plans is stale.

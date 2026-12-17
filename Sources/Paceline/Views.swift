@@ -63,7 +63,8 @@ struct TokensView: View {
             // Only with something under it: a first launch had a bare "PLAN LEFT".
             if !model.plans.isEmpty || setup || !missing.isEmpty {
                 if !model.plans.isEmpty {
-                    PlanSection(plans: model.orderedPlans)
+                    PlanSection(plans: model.orderedPlans, notes: Dictionary(uniqueKeysWithValues:
+                        Set(model.plans.map(\.agent)).compactMap { agent in model.fetchNote(agent).map { (agent, $0) } }))
                     SwitchAccountLine(plans: model.plans, accounts: model.claudeAccounts, controller: controller)
                 }
                 if setup { ClaudePlanSetup(model: model, controller: controller) }
@@ -369,6 +370,8 @@ struct FlowLayout: Layout {
 /// model groups (Antigravity) gets one header and a line per group. Old data is dimmed.
 struct PlanSection: View {
     let plans: [PlanUsage]
+    /// Why an agent's numbers aren't new ("Signed out. Run claude auth login"), by agent.
+    var notes: [String: String] = [:]
 
     private var agents: [(agent: String, plans: [PlanUsage])] {
         var out: [(agent: String, plans: [PlanUsage])] = []
@@ -395,6 +398,10 @@ struct PlanSection: View {
                             } else if Self.onPace(entry.plans, now: context.date) {
                                 Text("On pace").font(.system(size: 10.5)).foregroundStyle(Color(hex: 0x32D74B).opacity(0.8))
                             }
+                        }
+                        if let note = notes[entry.agent] {
+                            Text(note).font(.system(size: 10.5)).foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                         }
                         if entry.plans.count == 1 {
                             let labelWidth: CGFloat = entry.plans[0].windows.contains { $0.isModelScoped } ? 62 : 34

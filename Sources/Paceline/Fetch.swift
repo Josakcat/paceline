@@ -45,7 +45,38 @@ enum FreshLimits {
     enum Outcome: Sendable, Equatable {
         case saved
         case empty      // it answered, with no numbers in it
+        case signedOut  // it answered with no numbers, no plan and rate limits not available: logged out
         case failed     // not installed, timed out, or nothing to read
+    }
+
+    /// An account's last answer, and when: what the panel and Settings say about it.
+    struct Answer: Sendable, Equatable {
+        let outcome: Outcome
+        let at: Date
+    }
+
+    /// What to say under an account's numbers after its last answer, or nil.
+    /// Only for an account that has numbers (`planAt`), and only while they're
+    /// older than the answer (the status line may have saved newer ones since).
+    /// An API-key account answers like a signed-out one, so with no numbers nothing is said.
+    /// Empty isn't called a 429: no network can answer the same.
+    static func note(_ answer: Answer?, planAt: Date?, configDir: String?) -> String? {
+        guard let answer, let planAt, planAt < answer.at else { return nil }
+        switch answer.outcome {
+        case .signedOut: return "Signed out. Run " + SignInCommand("claude auth login", configDir: configDir).display
+        case .empty: return "No new numbers from Claude yet. Asking again every 15 min"
+        case .saved, .failed: return nil
+        }
+    }
+
+    /// The outcome of a `get_usage` answer that had no numbers. Signed out only
+    /// when it says so plainly: `rate_limits_available` false and
+    /// `subscription_type` null, both there. Missing fields (an older CLI) are empty.
+    static func outcome(ofEmptyUsage response: [String: Any]) -> Outcome {
+        guard let available = response["rate_limits_available"] as? NSNumber,
+              CFGetTypeID(available) == CFBooleanGetTypeID(), !available.boolValue,
+              response["subscription_type"] is NSNull else { return .empty }
+        return .signedOut
     }
 
     // MARK: - Commands
@@ -75,8 +106,10 @@ enum FreshLimits {
     private static func ask(_ target: Target) -> Outcome {
         switch target.kind {
         case .claude(let configDir):
-            guard let command = claudeCommand, let limits = askClaude(command, configDir: configDir) else { return .failed }
-            guard let windows = windows(fromUsage: limits) else { return .empty }
+            guard let command = claudeCommand, let response = askClaude(command, configDir: configDir) else { return .failed }
+            guard let windows = windows(fromUsage: response["rate_limits"] as? [String: Any] ?? [:]) else {
+                return outcome(ofEmptyUsage: response)
+            }
             PlanUsageReader.save(windows, to: target.id == "claude" ? PlanUsageReader.ownClaudeFile : PlanUsageReader.claudeFile(account: target.id),
                                  fetched: true)
             return .saved
@@ -118,10 +151,15 @@ enum FreshLimits {
 
     /// The `rate_limits` from a `control_response` line answering `id`, if this is it.
     static func rateLimits(inLine line: Data, id: String) -> [String: Any]? {
+        usage(inLine: line, id: id).map { $0["rate_limits"] as? [String: Any] ?? [:] }
+    }
+
+    /// The whole `get_usage` answer from a `control_response` line answering `id`, if this is it.
+    static func usage(inLine line: Data, id: String) -> [String: Any]? {
         guard let message = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any],
               message["type"] as? String == "control_response",
               let response = message["response"] as? [String: Any], response["request_id"] as? String == id else { return nil }
-        return (response["response"] as? [String: Any])?["rate_limits"] as? [String: Any] ?? [:]
+        return response["response"] as? [String: Any] ?? [:]
     }
 
     private static func askClaude(_ command: String, configDir: String?, timeout: TimeInterval = 20) -> [String: Any]? {
@@ -134,7 +172,7 @@ enum FreshLimits {
         _ = run(command, ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
                           "--no-session-persistence", "--setting-sources", "", "--strict-mcp-config"],
                 environment: environment, input: Data(request.utf8), timeout: timeout) { line in
-            found = autoreleasepool { rateLimits(inLine: line, id: id) }
+            found = autoreleasepool { usage(inLine: line, id: id) }
             return found != nil
         }
         return found

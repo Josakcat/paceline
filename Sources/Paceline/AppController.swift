@@ -358,8 +358,12 @@ final class AppController {
         fetchStarted = now
         Task {
             let outcomes = await Task.detached(priority: .utility) { due.map { ($0.id, FreshLimits.fetch($0)) } }.value
+            let answered = Date()
             for (id, outcome) in outcomes where outcome != .failed {
-                emptyAt[id] = outcome == .empty ? Date() : nil
+                // Signed out stays under the same rule as empty: an account with numbers is
+                // asked again in 15 minutes (so it comes back after a sign-in), one without in 6 hours.
+                emptyAt[id] = outcome == .saved ? nil : answered
+                model.fetchAnswers[id] = .init(outcome: outcome, at: answered)
             }
             fetching = false
             refreshPlans()

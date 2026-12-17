@@ -299,6 +299,7 @@ struct SettingsView: View {
 
     /// Logo · name · plan · who · then ✓, Sign in… or Install…, and ⓘ.
     private func accountRow(_ account: AccountInfo, indent: Bool = false) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
         HStack(spacing: 7) {
             HStack(spacing: 7) {
                 Image(nsImage: AILogos.listIcon(for: account.agent, size: indent ? 16 : 18))
@@ -318,6 +319,13 @@ struct SettingsView: View {
                 .popover(isPresented: Binding(get: { model.accountDetails == account.agent },
                                               set: { if !$0, model.accountDetails == account.agent { model.accountDetails = nil } }),
                          arrowEdge: .trailing) { details(account) }
+        }
+            // Why its numbers aren't new: signed out, or an empty answer.
+            if let note = model.fetchNote(account.agent) {
+                Text(note).font(.caption).foregroundStyle(.secondary).lineLimit(2).truncationMode(.middle)
+                    .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                    .padding(.leading, indent ? 23 : 25)
+            }
         }
         .padding(.leading, indent ? 25 : 0)
     }
@@ -425,6 +433,9 @@ struct SettingsView: View {
             if let left {
                 let age = AppModel.staleNote(model.plans.filter { $0.agent == account.agent })
                 Text([left, age].compactMap { $0 }.joined(separator: " · ")).font(.caption.monospacedDigit())
+                if let why = model.fetchNote(account.agent) {
+                    Text(why).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                }
             }
             if let note = note(account) { Text(note).font(.caption).foregroundStyle(.secondary) }
             if let provider {

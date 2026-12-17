@@ -702,6 +702,48 @@ enum SelfTest {
         check(FreshLimits.due(targets, lastAsked: [:], emptyAt: ["work": now.addingTimeInterval(-3600)], now: now).map(\.id) == ["claude", "antigravity"],
               "another account's empty answer doesn't hold this one back")
 
+        // Why there are no numbers: get_usage's whole answer (claude CLI 2.1.351, both "success").
+        func answer(_ inner: String) -> (FreshLimits.Outcome, [String: Any]?) {
+            let full = #"{"type":"control_response","response":{"subtype":"success","request_id":"p-2","response":"# + inner + "}}"
+            guard let usage = FreshLimits.usage(inLine: Data(full.utf8), id: "p-2") else { return (.failed, nil) }
+            let windows = FreshLimits.windows(fromUsage: usage["rate_limits"] as? [String: Any] ?? [:])
+            return (windows == nil ? FreshLimits.outcome(ofEmptyUsage: usage) : .saved, windows)
+        }
+        check(answer(#"{"subscription_type":null,"rate_limits_available":false,"rate_limits":null}"#).0 == .signedOut,
+              "no plan, rate limits not available, none → signed out")
+        check(answer(#"{"subscription_type":"max","rate_limits_available":true,"rate_limits":null}"#).0 == .empty,
+              "signed in (max) but rate_limits null (a 429, or no network) → empty, not signed out")
+        let full = answer(#"{"subscription_type":"max","rate_limits_available":true,"rate_limits":{"five_hour":{"utilization":10,"resets_at":"2026-12-17T10:00:00Z"}}}"#)
+        check(full.0 == .saved && (full.1?["five_hour"] as? [String: Any])?["used"] as? Double == 10, "with numbers → saved")
+        check(answer(#"{"rate_limits":null}"#).0 == .empty && answer(#"{"rate_limits_available":false,"rate_limits":null}"#).0 == .empty
+              && answer(#"{"subscription_type":null,"rate_limits":null}"#).0 == .empty
+              && answer(#"{"subscription_type":null,"rate_limits_available":0,"rate_limits":null}"#).0 == .empty,
+              "a field missing or not a plain false (an older CLI) → empty")
+        let planAt = now.addingTimeInterval(-3 * 3600), asked = now.addingTimeInterval(-60)
+        check(FreshLimits.note(.init(outcome: .signedOut, at: asked), planAt: planAt, configDir: nil) == "Signed out. Run claude auth login",
+              "signed out, main account → Signed out. Run claude auth login")
+        check(FreshLimits.note(.init(outcome: .signedOut, at: asked), planAt: planAt, configDir: "/tmp/home/.claude-two")
+              == "Signed out. Run CLAUDE_CONFIG_DIR=/tmp/home/.claude-two claude auth login", "signed out, extra account → the command with its folder")
+        check(FreshLimits.note(.init(outcome: .empty, at: asked), planAt: planAt, configDir: nil)
+              == "No new numbers from Claude yet. Asking again every 15 min", "empty, had numbers → asking again every 15 min")
+        check(FreshLimits.note(.init(outcome: .saved, at: asked), planAt: planAt, configDir: nil) == nil
+              && FreshLimits.note(.init(outcome: .failed, at: asked), planAt: planAt, configDir: nil) == nil
+              && FreshLimits.note(nil, planAt: planAt, configDir: nil) == nil, "saved, failed or never asked: nothing said")
+        check(FreshLimits.note(.init(outcome: .signedOut, at: asked), planAt: nil, configDir: nil) == nil,
+              "signed out with no numbers ever (could be an API key): nothing said")
+        check(FreshLimits.note(.init(outcome: .signedOut, at: asked), planAt: now, configDir: nil) == nil,
+              "numbers saved after the answer (the status line): the note goes")
+        let noteModel = AppModel()
+        noteModel.claudeAccounts = [ClaudeAccount(id: "two", name: "Two", configDir: "/tmp/home/.claude-two")]
+        noteModel.plans = [PlanUsage(agent: "Two", windows: [PlanWindow(label: "Week", left: 50, resets: now.addingTimeInterval(86400))], at: planAt)]
+        noteModel.fetchAnswers = ["two": .init(outcome: .signedOut, at: asked)]
+        check(noteModel.fetchNote("Two") == "Signed out. Run CLAUDE_CONFIG_DIR=/tmp/home/.claude-two claude auth login" && noteModel.fetchNote("Claude") == nil
+              && noteModel.fetchNote("Codex") == nil, "the model finds an extra account's note by name; others have none")
+        // Signed out keeps no new quiet: like an empty answer, an account with numbers is asked again in 15 minutes.
+        let out2 = FreshLimits.Target(id: "two", kind: .claude(configDir: "/tmp/home/.claude-two"), at: now.addingTimeInterval(-3 * 3600))
+        check(FreshLimits.due([out2], lastAsked: ["two": now.addingTimeInterval(-16 * 60)], emptyAt: ["two": now.addingTimeInterval(-16 * 60)], now: now).map(\.id) == ["two"],
+              "signed out 16 minutes ago, had numbers: asked again")
+
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("paceline-fresh-\(UUID().uuidString)")
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
