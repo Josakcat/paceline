@@ -32,6 +32,12 @@ enum AccountsLayout {
         }
     }
 
+    /// The accounts with those a fetch found signed out as "Not signed in": Claude's
+    /// .claude.json still names an account after it's signed out.
+    static func confirmed(_ accounts: [AccountInfo], signedOut: (String) -> Bool) -> [AccountInfo] {
+        accounts.map { $0.isSignedIn && signedOut($0.agent) ? AccountInfo(agent: $0.agent, status: "Not signed in") : $0 }
+    }
+
     /// The groups that have someone, in order. Within one, AIs with plan limits
     /// come first, then usage, then sign-in only, each in the table's order.
     /// Added Claude accounts (`extras`, by name) sit under Claude, which goes

@@ -3,3 +3,6 @@
 dist/
 .DS_Store
 *.dmg
+
+# The Rust core, built by scripts/sync-core.sh (a 40 MB static lib)
+Frameworks/

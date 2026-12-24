@@ -65,7 +65,14 @@ Old data is dimmed and says how old it is.
 
 Paceline needs macOS 14 or later.
 
-**Build it yourself** (Xcode or the Swift 6 toolchain):
+**Build it yourself.** You need Xcode or the Swift 6 toolchain, and Rust: part of Paceline is [paceline-core](https://github.com/Josakcat/paceline-core), a Rust library shared with the Windows version, which isn't out yet. Install Rust with [rustup](https://rustup.rs) and add the two Apple targets:
+
+```bash
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+```
+
+Then:
 
 ```bash
 git clone https://github.com/Josakcat/paceline.git
@@ -74,7 +81,7 @@ scripts/build-app.sh --install     # builds Paceline.app and copies it to ~/Appl
 open ~/Applications/Paceline.app
 ```
 
-`scripts/build-app.sh --universal` builds for Apple silicon and Intel. `scripts/make-dmg.sh` makes a disk image.
+The first build runs `scripts/sync-core.sh`, which fetches paceline-core at the tag in `CORE_REF` and builds it. It stops if that build doesn't match the Swift binding in `Sources/PacelineCore`. `scripts/build-app.sh --universal` builds for Apple silicon and Intel. `scripts/make-dmg.sh` makes a disk image.
 
 **Or download a release.** Releases aren't notarized yet. The first time you open it, macOS says it can't verify the app: choose **Done**, not **Move to Trash**. Then go to **System Settings → Privacy & Security** and choose **Open Anyway**.
 

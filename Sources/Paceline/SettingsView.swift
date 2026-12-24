@@ -14,7 +14,9 @@ struct SettingsView: View {
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
     @State private var loginError: String?
     @State private var copied: String?     // the text last copied, for its button's "Copied"
-    @State private var accounts: [AccountInfo] = []
+    @State private var readAccounts: [AccountInfo] = []
+    /// As read, but one a fetch found signed out needs sign-in, whatever its file says.
+    private var accounts: [AccountInfo] { AccountsLayout.confirmed(readAccounts) { model.signInFix($0) != nil } }
     @State private var loadingAccounts = false
     @State private var removing: ClaudeAccount?
     @State private var foundName = ""
@@ -320,8 +322,8 @@ struct SettingsView: View {
                                               set: { if !$0, model.accountDetails == account.agent { model.accountDetails = nil } }),
                          arrowEdge: .trailing) { details(account) }
         }
-            // Why its numbers aren't new: signed out, or an empty answer.
-            if let note = model.fetchNote(account.agent) {
+            // Why its numbers aren't new: an empty answer. Signed out, the row says so itself, with Sign in….
+            if model.signInFix(account.agent) == nil, let note = model.fetchNote(account.agent) {
                 Text(note).font(.caption).foregroundStyle(.secondary).lineLimit(2).truncationMode(.middle)
                     .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                     .padding(.leading, indent ? 23 : 25)
@@ -583,7 +585,7 @@ struct SettingsView: View {
         loadingAccounts = true
         Task {
             let found = await Task.detached { AccountsReader.all() }.value
-            accounts = found
+            readAccounts = found
             loadingAccounts = false
         }
     }

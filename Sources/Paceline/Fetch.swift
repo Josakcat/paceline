@@ -1,5 +1,6 @@
 import Foundation
 import os
+import PacelineCore
 
 /// "Fetch fresh numbers when stale" (off unless turned on): when a plan is
 /// over 15 minutes old, or missing, the AIs' own commands are asked for it.
@@ -34,9 +35,11 @@ enum FreshLimits {
     /// (`emptyAt`) in the last 6 hours. An account that has had numbers can
     /// answer empty now and then (say, right after a wake with no network yet),
     /// so an empty answer doesn't quiet it: it's asked again in 15 minutes.
-    static func due(_ targets: [Target], lastAsked: [String: Date], emptyAt: [String: Date] = [:], now: Date = Date()) -> [Target] {
+    /// `signedIn`: accounts that just signed in, asked whatever the times say.
+    static func due(_ targets: [Target], lastAsked: [String: Date], emptyAt: [String: Date] = [:], signedIn: Set<String> = [],
+                    now: Date = Date()) -> [Target] {
         targets.filter { target in
-            (target.at.map { now.timeIntervalSince($0) >= every } ?? true)
+            signedIn.contains(target.id) || (target.at.map { now.timeIntervalSince($0) >= every } ?? true)
                 && (lastAsked[target.id].map { now.timeIntervalSince($0) >= every } ?? true)
                 && (target.at != nil || (emptyAt[target.id].map { now.timeIntervalSince($0) >= quietAfterEmpty } ?? true))
         }
@@ -60,10 +63,10 @@ enum FreshLimits {
     /// older than the answer (the status line may have saved newer ones since).
     /// An API-key account answers like a signed-out one, so with no numbers nothing is said.
     /// Empty isn't called a 429: no network can answer the same.
-    static func note(_ answer: Answer?, planAt: Date?, configDir: String?) -> String? {
+    static func note(_ answer: Answer?, planAt: Date?) -> String? {
         guard let answer, let planAt, planAt < answer.at else { return nil }
         switch answer.outcome {
-        case .signedOut: return "Signed out. Run " + SignInCommand("claude auth login", configDir: configDir).display
+        case .signedOut: return "Signed out"   // with a Sign in… button (AppModel.signInFix)
         case .empty: return "No new numbers from Claude yet. Asking again every 15 min"
         case .saved, .failed: return nil
         }
@@ -106,10 +109,8 @@ enum FreshLimits {
     private static func ask(_ target: Target) -> Outcome {
         switch target.kind {
         case .claude(let configDir):
-            guard let command = claudeCommand, let response = askClaude(command, configDir: configDir) else { return .failed }
-            guard let windows = windows(fromUsage: response["rate_limits"] as? [String: Any] ?? [:]) else {
-                return outcome(ofEmptyUsage: response)
-            }
+            guard let command = claudeCommand, let answer = askClaude(command, configDir: configDir, target: target.id) else { return .failed }
+            guard let windows = answer.windows else { return answer.outcome == .saved ? .empty : answer.outcome }
             PlanUsageReader.save(windows, to: target.id == "claude" ? PlanUsageReader.ownClaudeFile : PlanUsageReader.claudeFile(account: target.id),
                                  fetched: true)
             return .saved
@@ -123,6 +124,37 @@ enum FreshLimits {
             try? data.write(to: file, options: .atomic)
             return .saved
         }
+    }
+
+    /// A `get_usage` answer: its windows as the status line saves them (nil: none)
+    /// and what it means (`.saved` when it had numbers).
+    struct UsageAnswer {
+        let windows: [String: Any]?
+        let outcome: Outcome
+    }
+
+    /// The answer to `id` in one stream-json line, or nil when this line isn't it.
+    /// Read by the shared Rust core (paceline-core); if that throws (a panic),
+    /// by the Swift reader below, and `rustFailed` is called. A line that isn't
+    /// UTF-8 goes to the Swift reader, as it always did.
+    static func answer(inLine line: Data, id: String, rustFailed: () -> Void = {}) -> UsageAnswer? {
+        if let text = String(data: line, encoding: .utf8) {
+            do {
+                return try parseClaudeUsageLine(line: text, requestId: id).map(UsageAnswer.init(core:))
+            } catch {
+                rustFailed()   // the error can quote the line: never logged
+            }
+        }
+        return swiftAnswer(inLine: line, id: id)
+    }
+
+    /// The Swift reader (Paceline ≤ 0.1.12), kept whole as the fallback.
+    static func swiftAnswer(inLine line: Data, id: String) -> UsageAnswer? {
+        guard let usage = usage(inLine: line, id: id) else { return nil }
+        guard let windows = windows(fromUsage: usage["rate_limits"] as? [String: Any] ?? [:]) else {
+            return UsageAnswer(windows: nil, outcome: outcome(ofEmptyUsage: usage))
+        }
+        return UsageAnswer(windows: windows, outcome: .saved)
     }
 
     /// `get_usage`'s `rate_limits` as the status line saves them:
@@ -162,19 +194,25 @@ enum FreshLimits {
         return response["response"] as? [String: Any] ?? [:]
     }
 
-    private static func askClaude(_ command: String, configDir: String?, timeout: TimeInterval = 20) -> [String: Any]? {
+    /// The environment `claude` runs in for one account.
+    static func claudeEnvironment(configDir: String?) -> [String: String] {
         var environment = ProcessInfo.processInfo.environment
         // The main account is no CLAUDE_CONFIG_DIR at all (an empty one would make the temp folder the config).
         if let configDir { environment["CLAUDE_CONFIG_DIR"] = configDir } else { environment.removeValue(forKey: "CLAUDE_CONFIG_DIR") }
+        return environment
+    }
+
+    private static func askClaude(_ command: String, configDir: String?, target: String, timeout: TimeInterval = 20) -> UsageAnswer? {
         let id = "paceline-\(UUID().uuidString.prefix(8))"
         let request = #"{"type":"control_request","request_id":"\#(id)","request":{"subtype":"get_usage"}}"# + "\n"
-        var found: [String: Any]?
+        var found: UsageAnswer?, rustFailed = false
         _ = run(command, ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
                           "--no-session-persistence", "--setting-sources", "", "--strict-mcp-config"],
-                environment: environment, input: Data(request.utf8), timeout: timeout) { line in
-            found = autoreleasepool { usage(inLine: line, id: id) }
+                environment: claudeEnvironment(configDir: configDir), input: Data(request.utf8), timeout: timeout) { line in
+            found = autoreleasepool { answer(inLine: line, id: id) { rustFailed = true } }
             return found != nil
         }
+        if rustFailed { log.notice("fetch \(target, privacy: .public): rust core error, used Swift") }
         return found
     }
 
@@ -272,4 +310,22 @@ private final class Running: @unchecked Sendable {
     func add(_ process: Process) { lock.withLock { processes.append(process) } }
     func remove(_ process: Process) { lock.withLock { processes.removeAll { $0 === process } } }
     func terminateAll() { lock.withLock { processes.filter(\.isRunning).forEach { $0.terminate() } } }
+}
+
+extension FreshLimits.UsageAnswer {
+    /// The Rust core's answer in the Swift reader's shape: `["used": Double, "resets_at": Double]` per window.
+    init(core: ClaudeUsageAnswer) {
+        var windows: [String: Any] = [:]
+        for (key, window) in core.windows {
+            var entry: [String: Any] = ["used": window.used]
+            if let resets = window.resetsAt { entry["resets_at"] = resets }
+            windows[key] = entry
+        }
+        self.windows = windows.isEmpty ? nil : windows
+        outcome = switch core.outcome {
+        case .numbers: windows.isEmpty ? .empty : .saved
+        case .empty: .empty
+        case .signedOut: .signedOut
+        }
+    }
 }

@@ -2,7 +2,7 @@ import Foundation
 
 extension SelfTest {
     /// Sign in…: each AI's command, the .command file, and that odd names stay words.
-    static func signInTests() -> Int {
+    @MainActor static func signInTests() -> Int {
         var failures = 0
         func check(_ ok: Bool, _ what: String) {
             if !ok { failures += 1 }
@@ -98,6 +98,8 @@ extension SelfTest {
             check(!FileManager.default.fileExists(atPath: file.path), "the file removes itself when it runs")
         }
 
+        failures += signedOutTests(in: dir)
+
         // Left over (its window closed first): removed next time, once 10 minutes old.
         let old = try? SignInLauncher.write(SignInCommand("codex login"), agent: "Codex", path: "/bin/echo", in: folder)
         let fresh = try? SignInLauncher.write(SignInCommand("codex login"), agent: "Codex", path: "/bin/echo", in: folder)
@@ -105,6 +107,112 @@ extension SelfTest {
         SignInLauncher.cleanUp(in: folder)
         check(old.map { !FileManager.default.fileExists(atPath: $0.path) } == true
               && fresh.map { FileManager.default.fileExists(atPath: $0.path) } == true, "left-over files removed; a new one kept")
+        return failures
+    }
+    /// A Claude account a fetch found signed out: its button, one Terminal at a time, and
+    /// signed in only once `claude auth status` says so.
+    @MainActor private static func signedOutTests(in dir: URL) -> Int {
+        var failures = 0
+        func check(_ ok: Bool, _ what: String) {
+            if !ok { failures += 1 }
+            print("\(ok ? "PASS" : "FAIL")  signed out: \(what)")
+        }
+        let now = Date(), asked = now.addingTimeInterval(-60)
+        let model = AppModel()
+        model.claudeAccounts = [ClaudeAccount(id: "two", name: "Two", configDir: "/tmp/home/.claude-two")]
+        model.plans = ["Claude", "Two", "Codex"].map {
+            PlanUsage(agent: $0, windows: [PlanWindow(label: "Week", left: 50, resets: now.addingTimeInterval(86400))], at: now.addingTimeInterval(-3 * 3600))
+        }
+        func answer(_ outcome: FreshLimits.Outcome) { model.fetchAnswers = ["claude": .init(outcome: outcome, at: asked), "two": .init(outcome: outcome, at: asked)] }
+
+        answer(.signedOut)
+        check(model.signInFix("Claude")?.action == .signIn(.init("claude auth login")), "main account → claude auth login")
+        check(model.signInFix("Two")?.action == .signIn(.init("claude auth login", configDir: "/tmp/home/.claude-two")) && model.signInFix("Two")?.agent == "Two",
+              "added account → the same with its CLAUDE_CONFIG_DIR")
+        check(model.signInFix("Codex") == nil, "another AI has no such button")
+        let named = [AccountInfo(agent: "Claude", status: "you@example.com", plan: "Pro"), AccountInfo(agent: "Codex", status: "Signed in · ChatGPT")]
+        let shown = AccountsLayout.confirmed(named) { model.signInFix($0) != nil }
+        check(shown.map { AccountsLayout.group($0.status) } == [.needsSignIn, .ready], "Settings: its file still names it, but it's Needs sign-in, not ✓")
+        for outcome in [FreshLimits.Outcome.empty, .saved, .failed] {
+            answer(outcome)
+            check(model.signInFix("Claude") == nil && model.signInFix("Two") == nil
+                  && AccountsLayout.confirmed(named) { model.signInFix($0) != nil } == named, "\(outcome): no button")
+        }
+
+        // Pressed over and over: one Terminal, until the wait is over. Each account waits by itself.
+        check(model.beginSignIn("Two") && !model.beginSignIn("Two") && !model.beginSignIn("Two") && model.beginSignIn("Claude"),
+              "pressed again while waiting: not opened again")
+        model.signInWaiting.remove("Two")
+        check(model.beginSignIn("Two"), "the wait over: it opens again")
+
+        // auth status: only a plain loggedIn counts.
+        check(ClaudeLogin.loggedIn(inStatus: #"{"loggedIn": true, "email": "you@example.com"}"#) == true
+              && ClaudeLogin.loggedIn(inStatus: #"{"loggedIn": false}"#) == false
+              && ClaudeLogin.loggedIn(inStatus: "Not logged in") == nil && ClaudeLogin.loggedIn(inStatus: #"{"loggedIn": 1}"#) == nil
+              && ClaudeLogin.loggedIn(inStatus: "{}") == nil, "auth status: loggedIn true or false, else unknown")
+        func next(_ signedIn: Bool?, _ before: Bool?, _ ended: Bool) -> SignInProgress { .next(signedIn: signedIn, before: before, ended: ended) }
+        check(next(false, false, false) == .waiting && next(nil, false, false) == .waiting && next(nil, false, true) == .waiting,
+              "not signed in until auth status says so")
+        check(next(true, false, false) == .signedIn && next(true, false, true) == .signedIn, "auth status says so: signed in")
+        check(next(true, true, false) == .waiting && next(true, nil, false) == .waiting && next(true, true, true) == .signedIn,
+              "it said so before too (an expired sign-in): only once the login ends")
+        check(next(false, false, true) == .gaveUp, "Terminal closed without signing in: the button is back")
+
+        // Signed in: the note goes, and that account alone is asked, once, whatever the 15 minutes say.
+        answer(.signedOut)
+        model.signedBackIn("Two")
+        check(model.fetchNote("Two") == nil && model.signInFix("Two") == nil && model.signInFix("Claude") != nil, "signed back in: its text and button go")
+        let targets = ["claude", "two"].map { FreshLimits.Target(id: $0, kind: .claude(configDir: nil), at: now.addingTimeInterval(-3 * 3600)) }
+        let justAsked = ["claude": asked, "two": asked]
+        check(FreshLimits.due(targets, lastAsked: justAsked, emptyAt: justAsked, signedIn: ["two"], now: now).map(\.id) == ["two"]
+              && FreshLimits.due(targets, lastAsked: justAsked, emptyAt: justAsked, now: now).isEmpty, "just signed in: asked now, the others wait")
+
+        // `claude auth status` for real, with a stand-in that's signed in only in one folder.
+        let tool = dir.appendingPathComponent("claude")
+        try? Data(#"""
+        #!/bin/sh
+        [ "$*" = "auth status" ] || exit 2
+        if [ "${CLAUDE_CONFIG_DIR-none}" = "/tmp/home/.claude-two" ]; then echo '{"loggedIn": true}'
+        elif [ "${CLAUDE_CONFIG_DIR-none}" = none ]; then echo '{"loggedIn": false}'; exit 1; fi
+
+        """#.utf8).write(to: tool)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: tool.path)
+        check(ClaudeLogin.loggedIn(configDir: "/tmp/home/.claude-two", command: tool.path) == true
+              && ClaudeLogin.loggedIn(configDir: nil, command: tool.path) == false
+              && ClaudeLogin.loggedIn(configDir: "/tmp/home/.claude-x", command: tool.path) == nil, "auth status is asked of the right account")
+
+        // The script's "still running" file goes when the login ends, and when its window closes.
+        let slow = dir.appendingPathComponent("slow tool")
+        try? Data("#!/bin/sh\n[ \"$1\" = wait ] && exec sleep 20\necho \"dir=${CLAUDE_CONFIG_DIR-none}\"\n".utf8).write(to: slow)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: slow.path)
+        let out = dir.appendingPathComponent("it's running")
+        func run(_ command: SignInCommand, hangUp: Bool) -> (during: Bool, after: Bool, output: String) {
+            let running = out.appendingPathComponent("\(UUID().uuidString).running")
+            guard let file = try? SignInLauncher.write(command, agent: "Claude", path: slow.path, running: running, in: out) else { return (false, true, "") }
+            FileManager.default.createFile(atPath: running.path, contents: nil)
+            let process = Process(), pipe = Pipe()
+            process.executableURL = URL(fileURLWithPath: "/bin/sh")
+            process.arguments = [file.path]
+            process.environment = ["PATH": "/usr/bin:/bin", "TERM": "dumb", "CLAUDE_CONFIG_DIR": "/tmp/from-the-shell"]
+            process.standardOutput = pipe
+            process.standardError = FileHandle.nullDevice
+            guard (try? process.run()) != nil else { return (false, true, "") }
+            var during = true
+            if hangUp {
+                Thread.sleep(forTimeInterval: 0.7)
+                during = FileManager.default.fileExists(atPath: running.path)
+                // Closing a Terminal window hangs up on everything in it.
+                let children = AccountsReader.run("/usr/bin/pgrep", ["-P", String(process.processIdentifier)]) ?? ""
+                kill(process.processIdentifier, SIGHUP)
+                children.split(separator: "\n").compactMap { pid_t($0) }.forEach { kill($0, SIGHUP) }
+            }
+            process.waitUntilExit()
+            return (during, FileManager.default.fileExists(atPath: running.path), String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self))
+        }
+        let done = run(SignInCommand("claude auth login"), hangUp: false)
+        check(!done.after && done.output.contains("dir=none"), "the login over: its file goes; the main account has no CLAUDE_CONFIG_DIR, even from the shell")
+        let closed = run(SignInCommand("claude wait"), hangUp: true)
+        check(closed.during && !closed.after, "the window closed: its file goes too")
         return failures
     }
 }

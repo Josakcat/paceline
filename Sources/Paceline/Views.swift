@@ -64,7 +64,7 @@ struct TokensView: View {
             if !model.plans.isEmpty || setup || !missing.isEmpty {
                 if !model.plans.isEmpty {
                     PlanSection(plans: model.orderedPlans, notes: Dictionary(uniqueKeysWithValues:
-                        Set(model.plans.map(\.agent)).compactMap { agent in model.fetchNote(agent).map { (agent, $0) } }))
+                        Set(model.plans.map(\.agent)).compactMap { agent in model.fetchNote(agent).map { (agent, $0) } }), controller: controller)
                     SwitchAccountLine(plans: model.plans, accounts: model.claudeAccounts, controller: controller)
                 }
                 if setup { ClaudePlanSetup(model: model, controller: controller) }
@@ -370,8 +370,9 @@ struct FlowLayout: Layout {
 /// model groups (Antigravity) gets one header and a line per group. Old data is dimmed.
 struct PlanSection: View {
     let plans: [PlanUsage]
-    /// Why an agent's numbers aren't new ("Signed out. Run claude auth login"), by agent.
+    /// Why an agent's numbers aren't new ("Signed out"), by agent.
     var notes: [String: String] = [:]
+    let controller: AppController
 
     private var agents: [(agent: String, plans: [PlanUsage])] {
         var out: [(agent: String, plans: [PlanUsage])] = []
@@ -399,21 +400,37 @@ struct PlanSection: View {
                                 Text("On pace").font(.system(size: 10.5)).foregroundStyle(Color(hex: 0x32D74B).opacity(0.8))
                             }
                         }
-                        if let note = notes[entry.agent] {
+                        .opacity(stale ? 0.6 : 1)
+                        let signIn = controller.model.signInFix(entry.agent)
+                        if signIn == nil, let note = notes[entry.agent] {
                             Text(note).font(.system(size: 10.5)).foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                                .opacity(stale ? 0.6 : 1)
                         }
-                        if entry.plans.count == 1 {
-                            let labelWidth: CGFloat = entry.plans[0].windows.contains { $0.isModelScoped } ? 62 : 34
-                            ForEach(entry.plans[0].windows) { window in
-                                WindowBar(window: window, now: context.date, stale: stale, pace: entry.plans[0].pace(window, now: context.date),
-                                          labelWidth: labelWidth)
+                        Group {
+                            if entry.plans.count == 1 {
+                                let labelWidth: CGFloat = entry.plans[0].windows.contains { $0.isModelScoped } ? 62 : 34
+                                ForEach(entry.plans[0].windows) { window in
+                                    WindowBar(window: window, now: context.date, stale: stale, pace: entry.plans[0].pace(window, now: context.date),
+                                              labelWidth: labelWidth)
+                                }
+                            } else {
+                                ForEach(entry.plans) { GroupRow(plan: $0, now: context.date, stale: stale) }
                             }
-                        } else {
-                            ForEach(entry.plans) { GroupRow(plan: $0, now: context.date, stale: stale) }
+                        }
+                        .opacity(stale ? 0.6 : 1)
+                        // Not dimmed with the old numbers: it's what to do about them.
+                        if let signIn {
+                            HStack(spacing: 8) {
+                                Text(notes[entry.agent] ?? "Signed out").font(.system(size: 10.5)).foregroundStyle(.secondary)
+                                // The Set up card above can have the same button already.
+                                if !controller.model.shownSuggestions.contains(where: { $0.id == signIn.id }) {
+                                    SuggestionButtons(suggestion: signIn, controller: controller, compact: true)
+                                }
+                            }
+                            .padding(.top, 2)
                         }
                     }
-                    .opacity(stale ? 0.6 : 1)
                 }
             }
         }
@@ -565,7 +582,9 @@ struct SuggestionButtons: View {
             case .signIn(let command):
                 Button("Sign in…") { controller.signIn(suggestion) }
                     .buttonStyle(.borderedProminent).tint(PacelineMark.deepMint)
+                    .disabled(waiting)
                     .help("Opens Terminal running \(command.display)")
+                    .accessibilityLabel("Sign in to \(suggestion.agent)")
                 if waiting { waitingLabel }
                 // The way round: type it yourself.
                 if !compact {

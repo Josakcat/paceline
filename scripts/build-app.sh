@@ -18,6 +18,9 @@ for arg in "$@"; do
   esac
 done
 
+# The Rust core (paceline-core) goes along in Frameworks/; built and copied in the first time.
+[[ -d "$SRC/Frameworks/paceline_coreFFI.xcframework" ]] || "$SRC/scripts/sync-core.sh"
+
 mkdir -p "$WORK/src"
 rsync -a --delete --exclude .build --exclude .git --exclude prototype --exclude dist "$SRC/" "$WORK/src/"
 cd "$WORK/src"

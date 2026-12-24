@@ -40,6 +40,10 @@ final class AppController {
             model.accountUsage = Demo.accountUsage
             model.otherUsage = Demo.otherUsage()
             model.claudeLastActive = Date()
+            if Demo.isSignedOut {
+                for id in ["claude", "work"] { model.fetchAnswers[id] = .init(outcome: .signedOut, at: Date()) }
+                model.signInWaiting = ["Work"]
+            }
         } else {
             let monitor = TokenMonitor { [weak self] snapshot, latestWrite in
                 Task { @MainActor in self?.usageUpdated(snapshot, latestWrite) }
@@ -329,6 +333,8 @@ final class AppController {
     private var lastAsked: [String: Date] = [:]
     /// Accounts whose answer had no numbers, and when: left alone for 6 hours.
     private var emptyAt: [String: Date] = [:]
+    /// Accounts that just signed in: asked once now, whatever the 15 minutes say.
+    private var justSignedIn: Set<String> = []
     private var fetching = false
     private var fetchStarted = Date.distantPast
 
@@ -350,8 +356,9 @@ final class AppController {
         if FreshLimits.agyCommand != nil {
             targets.append(.init(id: "antigravity", kind: .antigravity, at: model.plans.filter { $0.agent == "Antigravity" }.map(\.at).max()))
         }
-        let due = FreshLimits.due(targets, lastAsked: lastAsked, emptyAt: emptyAt)
+        let due = FreshLimits.due(targets, lastAsked: lastAsked, emptyAt: emptyAt, signedIn: justSignedIn)
         guard !due.isEmpty else { return }
+        justSignedIn.subtract(due.map(\.id))
         let now = Date()
         due.forEach { lastAsked[$0.id] = now }
         fetching = true
@@ -360,6 +367,8 @@ final class AppController {
             let outcomes = await Task.detached(priority: .utility) { due.map { ($0.id, FreshLimits.fetch($0)) } }.value
             let answered = Date()
             for (id, outcome) in outcomes where outcome != .failed {
+                // Asked before it signed in: that answer is old, and it's asked again right after this.
+                if outcome == .signedOut, justSignedIn.contains(id) { continue }
                 // Signed out stays under the same rule as empty: an account with numbers is
                 // asked again in 15 minutes (so it comes back after a sign-in), one without in 6 hours.
                 emptyAt[id] = outcome == .saved ? nil : answered
@@ -437,9 +446,21 @@ final class AppController {
 
     /// Sign in…: Terminal runs the AI's own login (SignIn.swift); the user signs in there.
     func signIn(_ suggestion: Suggestion) {
-        guard case .signIn(let command) = suggestion.action else { return }
-        guard SignInLauncher.launch(command, agent: suggestion.agent) else { NSSound.beep(); return }
-        watchSignIn(suggestion.agent)
+        let agent = suggestion.agent
+        // Pressed again while the first is still waiting: no second window.
+        guard case .signIn(let command) = suggestion.action, model.beginSignIn(agent) else { return }
+        guard let running = SignInLauncher.launch(command, agent: agent) else {
+            model.signInWaiting.remove(agent)
+            NSSound.beep()
+            return
+        }
+        if model.claudeID(agent) != nil {
+            // .claude.json names the account even when it's signed out; `claude auth status` knows.
+            let configDir = command.configDir
+            watchSignIn(agent, running: running) { _ in ClaudeLogin.loggedIn(configDir: configDir) }
+        } else {
+            watchSignIn(agent, running: running)
+        }
     }
 
     func openApp(_ bundleID: String, for agent: String? = nil) {
@@ -461,26 +482,46 @@ final class AppController {
     }
 
     /// Like the Add account guide: every 3 s for 3 minutes, is it signed in yet?
-    /// Reads only. When it is, the suggestion goes and a ✓ shows for a while.
-    private func watchSignIn(_ agent: String, for seconds: TimeInterval = 180,
-                             until done: @escaping @Sendable (AccountInfo?) -> Bool = { $0?.isSignedIn == true }) {
+    /// Reads only. When it is, the suggestion goes and a ✓ shows for a while, and a
+    /// Claude account's numbers are fetched once. `running` is there until Terminal's
+    /// login ends: ended without signing in, the button is back at once.
+    private func watchSignIn(_ agent: String, for seconds: TimeInterval = 180, running: URL? = nil,
+                             until done: @escaping @Sendable (AccountInfo?) -> Bool? = { $0?.isSignedIn == true }) {
         signInWatches[agent]?.cancel()
         model.signInWaiting.insert(agent)
         signInWatches[agent] = Task { [weak self] in
             let deadline = Date().addingTimeInterval(seconds)
             var found: AccountInfo?
-            var signedIn = false
-            while !Task.isCancelled, !signedIn, Date() < deadline {
+            var progress = SignInProgress.waiting
+            @MainActor func look() async -> Bool? {
+                guard let listed = self?.model.claudeAccounts else { return nil }
+                let (account, now) = await Task.detached {
+                    let account = AccountsReader.one(agent, listed: listed)
+                    return (account, done(account))
+                }.value
+                found = account
+                return now
+            }
+            // Only a sign-in has an ending to wait for; an install or an app is just looked at.
+            let before = running == nil ? false : await look()
+            while !Task.isCancelled, progress == .waiting, Date() < deadline {
                 try? await Task.sleep(for: .seconds(3))
-                guard let listed = self?.model.claudeAccounts else { return }
-                found = await Task.detached { AccountsReader.one(agent, listed: listed) }.value
-                signedIn = done(found)
+                // Before looking, so what it saw is from after the end.
+                let ended = running.map { !FileManager.default.fileExists(atPath: $0.path) } ?? false
+                progress = .next(signedIn: await look(), before: before, ended: ended)
             }
             guard let self, !Task.isCancelled else { return }
             model.signInWaiting.remove(agent)
             signInWatches[agent] = nil
-            guard signedIn else { return }
+            guard progress == .signedIn else { return }
             model.signInsChanged += 1
+            if running != nil, let id = model.claudeID(agent) {
+                model.signedBackIn(agent)
+                if model.fetchFresh {
+                    justSignedIn.insert(id)
+                    fetchFreshIfDue()
+                }
+            }
             refreshSuggestions()
             guard found?.isSignedIn == true else { return }   // installed, not signed in yet: Settings shows its Sign in…
             model.signInDone.insert(agent)

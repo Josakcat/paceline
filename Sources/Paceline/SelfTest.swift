@@ -32,6 +32,7 @@ enum SelfTest {
         failures += statusLineTests()
         failures += reportTests()
         failures += cpuLeanTests()
+        failures += coreTests()
         print(failures == 0 ? "ALL PASS" : "\(failures) FAILED")
         return failures == 0
     }
@@ -720,24 +721,21 @@ enum SelfTest {
               && answer(#"{"subscription_type":null,"rate_limits_available":0,"rate_limits":null}"#).0 == .empty,
               "a field missing or not a plain false (an older CLI) → empty")
         let planAt = now.addingTimeInterval(-3 * 3600), asked = now.addingTimeInterval(-60)
-        check(FreshLimits.note(.init(outcome: .signedOut, at: asked), planAt: planAt, configDir: nil) == "Signed out. Run claude auth login",
-              "signed out, main account → Signed out. Run claude auth login")
-        check(FreshLimits.note(.init(outcome: .signedOut, at: asked), planAt: planAt, configDir: "/tmp/home/.claude-two")
-              == "Signed out. Run CLAUDE_CONFIG_DIR=/tmp/home/.claude-two claude auth login", "signed out, extra account → the command with its folder")
-        check(FreshLimits.note(.init(outcome: .empty, at: asked), planAt: planAt, configDir: nil)
+        check(FreshLimits.note(.init(outcome: .signedOut, at: asked), planAt: planAt) == "Signed out", "signed out → Signed out (the button has the command)")
+        check(FreshLimits.note(.init(outcome: .empty, at: asked), planAt: planAt)
               == "No new numbers from Claude yet. Asking again every 15 min", "empty, had numbers → asking again every 15 min")
-        check(FreshLimits.note(.init(outcome: .saved, at: asked), planAt: planAt, configDir: nil) == nil
-              && FreshLimits.note(.init(outcome: .failed, at: asked), planAt: planAt, configDir: nil) == nil
-              && FreshLimits.note(nil, planAt: planAt, configDir: nil) == nil, "saved, failed or never asked: nothing said")
-        check(FreshLimits.note(.init(outcome: .signedOut, at: asked), planAt: nil, configDir: nil) == nil,
+        check(FreshLimits.note(.init(outcome: .saved, at: asked), planAt: planAt) == nil
+              && FreshLimits.note(.init(outcome: .failed, at: asked), planAt: planAt) == nil
+              && FreshLimits.note(nil, planAt: planAt) == nil, "saved, failed or never asked: nothing said")
+        check(FreshLimits.note(.init(outcome: .signedOut, at: asked), planAt: nil) == nil,
               "signed out with no numbers ever (could be an API key): nothing said")
-        check(FreshLimits.note(.init(outcome: .signedOut, at: asked), planAt: now, configDir: nil) == nil,
+        check(FreshLimits.note(.init(outcome: .signedOut, at: asked), planAt: now) == nil,
               "numbers saved after the answer (the status line): the note goes")
         let noteModel = AppModel()
         noteModel.claudeAccounts = [ClaudeAccount(id: "two", name: "Two", configDir: "/tmp/home/.claude-two")]
         noteModel.plans = [PlanUsage(agent: "Two", windows: [PlanWindow(label: "Week", left: 50, resets: now.addingTimeInterval(86400))], at: planAt)]
         noteModel.fetchAnswers = ["two": .init(outcome: .signedOut, at: asked)]
-        check(noteModel.fetchNote("Two") == "Signed out. Run CLAUDE_CONFIG_DIR=/tmp/home/.claude-two claude auth login" && noteModel.fetchNote("Claude") == nil
+        check(noteModel.fetchNote("Two") == "Signed out" && noteModel.fetchNote("Claude") == nil
               && noteModel.fetchNote("Codex") == nil, "the model finds an extra account's note by name; others have none")
         // Signed out keeps no new quiet: like an empty answer, an account with numbers is asked again in 15 minutes.
         let out2 = FreshLimits.Target(id: "two", kind: .claude(configDir: "/tmp/home/.claude-two"), at: now.addingTimeInterval(-3 * 3600))

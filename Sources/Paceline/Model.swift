@@ -321,12 +321,30 @@ final class AppModel {
         return parts.isEmpty ? nil : parts.joined(separator: " · ") + " left"
     }
 
-    /// Why a Claude account's numbers aren't new, from its last fetch ("Signed out. Run …"), by agent name.
+    /// Claude's or an added account's id in `fetchAnswers`, by its name; nil for any other AI.
+    func claudeID(_ agent: String) -> String? {
+        agent == "Claude" ? "claude" : claudeAccounts.first { $0.name == agent }?.id
+    }
+
+    /// Why a Claude account's numbers aren't new, from its last fetch ("Signed out"), by agent name.
     func fetchNote(_ agent: String) -> String? {
-        let extra = claudeAccounts.first { $0.name == agent }
-        guard extra != nil || agent == "Claude" else { return nil }
-        return FreshLimits.note(fetchAnswers[extra?.id ?? "claude"], planAt: plans.filter { $0.agent == agent }.map(\.at).max(),
-                                configDir: extra?.configDir)
+        guard let id = claudeID(agent) else { return nil }
+        return FreshLimits.note(fetchAnswers[id], planAt: plans.filter { $0.agent == agent }.map(\.at).max())
+    }
+
+    /// The Sign in… for a Claude account whose last fetch said it's signed out, else nil.
+    func signInFix(_ agent: String) -> Suggestion? {
+        guard let id = claudeID(agent), fetchAnswers[id]?.outcome == .signedOut, fetchNote(agent) != nil else { return nil }
+        return Suggestions.make(accounts: [AccountInfo(agent: agent, status: "Not signed in")], found: [], listed: claudeAccounts).first
+    }
+
+    /// Sign in… was pressed: true if it should open Terminal, false while an earlier press is still waiting.
+    func beginSignIn(_ agent: String) -> Bool { signInWaiting.insert(agent).inserted }
+
+    /// `claude auth status` says it's back: its signed-out answer no longer holds.
+    func signedBackIn(_ agent: String) {
+        guard let id = claudeID(agent), fetchAnswers[id]?.outcome == .signedOut else { return }
+        fetchAnswers[id] = nil
     }
 
     /// "as of 7 h ago" when the newest of these plans is stale.
